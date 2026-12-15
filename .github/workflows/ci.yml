@@ -1,7 +1,8 @@
 # Runs on every push and pull request. Offline and free: no API keys, no Docker, no cloud.
 #   tests: the environment suite (python -m pytest -q), with the pinned versions in constraints.txt
 #   site:  builds the website and opens every unit and station in a real browser (hub/smoke_web.py),
-#          which also checks that every code link on the site points to a file that exists
+#          which also checks that every code link on the site points to a file that exists, then tests
+#          the AI chat with the three providers' APIs mocked (hub/smoke_chat.py)
 name: CI
 on:
   push:
@@ -31,3 +32,4 @@ jobs:
       - run: python hub/build_hub.py --target web --ref ${{ github.sha }}
       - run: python hub/smoke_web.py
       - run: python hub/build_hub.py && python hub/smoke_web.py --single
+      - run: python hub/smoke_chat.py

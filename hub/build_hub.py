@@ -15,6 +15,10 @@ Both builds carry a code map: for every lab and project, which files it has and 
 function of its mine.py starts. The hub turns it into links to GitHub, pinned to --ref (a release
 tag in the website build, so the site and the code it links to always match).
 Progress (stations done, quiz scores) is kept in the browser's localStorage, per browser.
+
+The AI chat (hub/src/tutor/) sends the whole current unit as context, including the lab's README.md and
+HINTS.md. Both builds embed those two files as window.LABDOCS: inline in the single file, and one small
+file per unit in the website, loaded only when the chat needs it.
 """
 from __future__ import annotations
 
@@ -93,13 +97,34 @@ def map_links() -> tuple[dict, list[str]]:
     return link, sorted(nolink)
 
 
+def labdocs() -> dict:
+    """{unit id: {"path", "readme", "hints"}}: the README.md and HINTS.md of each unit's lab or project folder
+    (the lesson's repoPath), read from this checkout. The AI chat sends them with the unit."""
+    out = {}
+    for f in sorted((SRC / "lessons").glob("*.js")):
+        m = re.search(r'repoPath:\s*"([^"]+)"', f.read_text(encoding="utf-8"))
+        if not m:
+            continue
+        rel = m.group(1).strip("/")
+        d = ROOT / rel
+        docs = {n: (d / f"{n.upper()}.md").read_text(encoding="utf-8") for n in ("readme", "hints") if (d / f"{n.upper()}.md").exists()}
+        if docs:
+            out[f.stem] = {"path": rel, **docs}
+    return out
+
+
+def js_value(v) -> str:
+    """JSON that is safe inside an inline <script>: no "</" that could close it."""
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+
 def config_script(ref: str, web: bool, extra: dict | None = None) -> str:
     link, nolink = map_links()
     cfg = {"HUB_REF": ref, "CODEMAP": code_map(), "MAPLINK": link, "NOLINK": nolink}
     if web:
         cfg["HUB_WEB"] = 1
     cfg.update(extra or {})
-    body = ";".join(f"window.{k}={json.dumps(v, ensure_ascii=False, separators=(',', ':'))}" for k, v in cfg.items())
+    body = ";".join(f"window.{k}={js_value(v)}" for k, v in cfg.items())
     return f"<script>/* build config */\n{body};\n</script>\n"
 
 
@@ -131,7 +156,7 @@ def inline(match: re.Match) -> str:
 def build_single(ref: str) -> None:
     html = (SRC / "index.html").read_text(encoding="utf-8")
     first = TAG.search(html)
-    html = html[:first.start()] + config_script(ref, web=False) + html[first.start():]
+    html = html[:first.start()] + config_script(ref, web=False, extra={"LABDOCS": labdocs()}) + html[first.start():]
     html = TAG.sub(inline, html)
     fonts = embedded_fonts()
     if fonts:  # no network needed: drop the Google Fonts link and inline the same fonts
@@ -147,21 +172,25 @@ def build_single(ref: str) -> None:
 
 
 # ---------------------------------------------------------------- the website
-def lesson_stubs() -> dict:
+def lesson_stubs() -> tuple[dict, dict]:
     """Title, subtitle, hours and label of every unit, read by running its script in node.
-    The home page and the side menu need only these; the rest of a unit loads when it is opened."""
+    The home page and the side menu need only these; the rest of a unit loads when it is opened.
+    Also returns each unit's goals, which the AI chat sends on the home page."""
     js = r"""
 const fs = require("fs"), vm = require("vm"), path = require("path");
-const dir = process.argv[1], out = {};
+const dir = process.argv[1], out = { stubs: {}, goals: {} };
 for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".js")).sort()) {
   const window = {}; vm.runInNewContext(fs.readFileSync(path.join(dir, f), "utf8"), { window, console });
-  for (const [id, L] of Object.entries(window.LESSONS || {}))
-    out[id] = { n: L.n, title: L.title, he: L.he, hours: L.hours, label: L.label, stub: true };
+  for (const [id, L] of Object.entries(window.LESSONS || {})) {
+    out.stubs[id] = { n: L.n, title: L.title, he: L.he, hours: L.hours, label: L.label, stub: true };
+    out.goals[id] = L.goals || [];
+  }
 }
 process.stdout.write(JSON.stringify(out));
 """
     res = subprocess.run(["node", "-e", js, str(SRC / "lessons")], capture_output=True, text=True, check=True)
-    return json.loads(res.stdout)
+    out = json.loads(res.stdout)
+    return out["stubs"], out["goals"]
 
 
 def hashed(src: Path, sub: str, assets: Path) -> str:
@@ -170,6 +199,15 @@ def hashed(src: Path, sub: str, assets: Path) -> str:
     (assets / sub).mkdir(parents=True, exist_ok=True)
     (assets / sub / name).write_bytes(data)
     return f"assets/{sub}/{name}"
+
+
+def hashed_text(name: str, text: str, sub: str, assets: Path) -> str:
+    """Write generated text as a content-hashed asset, like hashed()."""
+    data = text.encode("utf-8")
+    fname = f"{name}.{hashlib.sha256(data).hexdigest()[:10]}.js"
+    (assets / sub).mkdir(parents=True, exist_ok=True)
+    (assets / sub / fname).write_bytes(data)
+    return f"assets/{sub}/{fname}"
 
 
 def build_web(ref: str, site_url: str) -> None:
@@ -194,11 +232,15 @@ def build_web(ref: str, site_url: str) -> None:
     # scripts: shared ones stay in the page as <script src>; per-unit ones are loaded on demand
     per_unit: dict[str, list[str]] = {}
     shared: list[str] = []
+    tutor_lazy: list[str] = []   # the AI chat's brief: loaded the first time the chat builds its context
     for m in TAG.finditer(html):
         src = m.group(1)
         if src.startswith(("http:", "https:")) or src == "repo.js" or not (SRC / src).exists():
             continue
         url = hashed(SRC / src, src.split("/")[0] if "/" in src else "js", assets)
+        if src == "tutor/brief.js":
+            tutor_lazy.append(url)
+            continue
         u = re.match(r"(?:lessons/(\d\d)|aids/l(\d\d)|labguides/(\d\d))\.js$", src)
         if u:
             per_unit.setdefault(next(g for g in u.groups() if g), []).append(url)
@@ -208,7 +250,13 @@ def build_web(ref: str, site_url: str) -> None:
     for files in per_unit.values():
         files.sort(key=lambda u: order[u.split("/")[1]])
     first = TAG.search(html)
-    head_scripts = config_script(ref, web=True, extra={"LESSON_FILES": per_unit, "LESSONS": lesson_stubs()})
+    stubs, goals = lesson_stubs()
+    tutor_lazy.append(hashed_text("goals", f"window.TUTOR_GOALS={js_value(goals)};\n", "tutor", assets))
+    labdoc_files = {uid: hashed_text(f"labdocs-{uid}", "window.LABDOCS=window.LABDOCS||{};"
+                                     f"window.LABDOCS[{json.dumps(uid)}]={js_value(doc)};\n", "labdocs", assets)
+                    for uid, doc in labdocs().items()}
+    head_scripts = config_script(ref, web=True, extra={"LESSON_FILES": per_unit, "LESSONS": stubs,
+                                                       "TUTOR_FILES": tutor_lazy, "LABDOC_FILES": labdoc_files})
     head_scripts += "".join(f'<script src="{u}"></script>\n' for u in shared)
     html = html[:first.start()] + head_scripts + TAG.sub("", html[first.start():])
     html = re.sub(r"<title>.*?</title>\n?", "", html)
