@@ -362,6 +362,9 @@ bdi.lt { unicode-bidi: isolate; }
 
 <script src="course.js?v=21"></script>
 <script src="live.js?v=21"></script>
+<!-- AI tutor chat: brief (system block 1) and the panel; see hub/src/tutor/ -->
+<script src="tutor/brief.js?v=1"></script>
+<script src="tutor/chat.js?v=1"></script>
 <script src="lessons/01.js?v=21"></script>
 <script src="lessons/02.js?v=21"></script>
 <script src="aids/l02.js?v=21"></script>
@@ -755,6 +758,7 @@ function stSlides(L, c) {
   const host = $("#slide-host", deck);
   const draw = () => {
     const s = L.slides[i];
+    window.HUB_SLIDE = { id: pad(L.n), i };   // the open slide, for the AI chat's "where am I" note
     host.innerHTML = "";
     host.append(h(`<article class="slide" aria-roledescription="slide" aria-label="${i + 1} מתוך ${N}"><div class="eyebrow">${esc(s.kicker)}</div><h2>${s.title}</h2>${s.html}</article>`));
     $("#dots", deck).innerHTML = L.slides.map((_, j) => `<i class="${j === i ? "on" : ""}"></i>`).join("");
